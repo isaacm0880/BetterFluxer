@@ -42,6 +42,8 @@ class MiniEmitter {
   }
 }
 
+const RPC_CUSTOM_STATUS_FALLBACK = "🎮 Codex · Running wild — burning all those tokens";
+
 module.exports = class DiscordRPCEmuPlugin {
   constructor(api) {
     this.api = api;
@@ -434,6 +436,26 @@ module.exports = class DiscordRPCEmuPlugin {
     return token;
   }
 
+  getFluxerCustomStatusUrl() {
+    const win = this.api.app.getWindow?.();
+    if (!win || win.location?.protocol !== "fluxer-app:" || win.location?.hostname !== "app") return "";
+    const accountKey = String(win.localStorage?.getItem("fluxer:auth:active-account-key") || "");
+    const separator = accountKey.lastIndexOf("::");
+    if (separator <= 0 || separator === accountKey.length - 2) return "";
+    const instanceKey = accountKey.slice(0, separator);
+    const accountUserId = accountKey.slice(separator + 2);
+    const currentUserId = win.localStorage?.getItem("userId");
+    if (currentUserId && currentUserId !== accountUserId) return "";
+    try {
+      const endpoint = new URL(instanceKey);
+      if (!/^https?:$/.test(endpoint.protocol) || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) return "";
+    } catch (_) {
+      return "";
+    }
+    // Fluxer 2026.1129 desktop routes REST through the active instance's scoped local API.
+    return `/api/${encodeURIComponent(instanceKey)}/v1/users/@me/settings`;
+  }
+
   normalizeCustomStatusValue(value) {
     if (!value || typeof value !== "object") return null;
     const text = String(value.text || "").trim();
@@ -482,49 +504,27 @@ module.exports = class DiscordRPCEmuPlugin {
 
   async readCurrentFluxerCustomStatus() {
     const win = this.api.app.getWindow?.();
-    if (!win || typeof win.fetch !== "function") return null;
+    const url = this.getFluxerCustomStatusUrl();
     const token = this.getAuthToken();
-    const baseHeaders = { Accept: "application/json" };
-    const headerVariants = [{ ...baseHeaders }];
-    if (token) {
-      headerVariants.push({ ...baseHeaders, Authorization: token });
-      headerVariants.push({ ...baseHeaders, Authorization: `Bearer ${token}` });
+    if (!win || typeof win.fetch !== "function" || !url || !token) return undefined;
+    try {
+      const res = await win.fetch(url, {
+        method: "GET",
+        headers: { Accept: "application/json", Authorization: token }
+      });
+      if (!res?.ok) return undefined;
+      const payload = await res.json();
+      if (!payload || typeof payload !== "object" || !Object.prototype.hasOwnProperty.call(payload, "custom_status")) return undefined;
+      return this.normalizeCustomStatusValue(payload.custom_status);
+    } catch (_) {
+      return undefined;
     }
-    const targets = [
-      "/api/v1/users/@me/settings",
-      "/api/v1/users/@me",
-      "/api/v1/users/@me/profile",
-      "https://web.fluxer.app/api/v1/users/@me/settings",
-      "https://web.fluxer.app/api/v1/users/@me",
-      "https://web.fluxer.app/api/v1/users/@me/profile"
-    ];
-    for (const url of targets) {
-      for (const headers of headerVariants) {
-        try {
-          const res = await win.fetch(url, { method: "GET", credentials: "include", headers });
-          if (!res || !res.ok) continue;
-          const payload = await res.json().catch(() => null);
-          const customStatus = this.extractCustomStatusFromPayload(payload);
-          const hasStatusField =
-            Boolean(payload && typeof payload === "object" && Object.prototype.hasOwnProperty.call(payload, "custom_status")) ||
-            Boolean(
-              payload &&
-              payload.status &&
-              typeof payload.status === "object" &&
-              Object.prototype.hasOwnProperty.call(payload.status, "custom_status")
-            );
-          if (customStatus || hasStatusField) {
-            return customStatus;
-          }
-        } catch (_) {}
-      }
-    }
-    return null;
   }
 
   async ensureSavedUserCustomStatus() {
     if (this.statusSyncOwnsStatus) return this.savedUserCustomStatus;
     const currentStatus = await this.readCurrentFluxerCustomStatus();
+    if (currentStatus === undefined) throw new Error("Could not read the current Fluxer custom status");
     this.savedUserCustomStatus = currentStatus;
     this.api.storage.set("savedUserCustomStatus", currentStatus);
     return currentStatus;
@@ -540,6 +540,7 @@ module.exports = class DiscordRPCEmuPlugin {
   }
 
   buildProgressSuffix(positionMs, durationMs) {
+    if (positionMs == null) return "";
     const pos = Number(positionMs);
     if (!Number.isFinite(pos) || pos < 0) return "";
     const posText = this.formatClock(pos);
@@ -552,25 +553,7 @@ module.exports = class DiscordRPCEmuPlugin {
 
   buildNowPlayingTextFromActivity(activity) {
     const a = activity && typeof activity === "object" ? activity : {};
-    const activityType = Number.isFinite(Number(a.type)) ? Number(a.type) : null;
-    const isGame = activityType === 0;
-    const details = String(a.details || a.name || "").trim();
-    const state = String(a.state || "").trim();
-    if (!details && !state) return "";
-    let text = details;
-    if (state) {
-      text = text ? `${details} - ${state}` : state;
-    }
-    const ts = a.timestamps && typeof a.timestamps === "object" ? a.timestamps : null;
-    const startMs = ts && Number.isFinite(Number(ts.start)) ? Number(ts.start) : null;
-    const endMs = ts && Number.isFinite(Number(ts.end)) ? Number(ts.end) : null;
-    const now = Date.now();
-    const positionMs = startMs != null ? Math.max(0, now - startMs) : null;
-    const durationMs = startMs != null && endMs != null && endMs > startMs ? endMs - startMs : null;
-    text += this.buildProgressSuffix(positionMs, durationMs);
-    text = `${isGame ? "🎮 Playing " : "🎵 Listening to "}${text}`.trim();
-    if (text.length > 120) text = text.slice(0, 117) + "...";
-    return text;
+    return a.name || a.details || a.state ? RPC_CUSTOM_STATUS_FALLBACK : "";
   }
 
   getMediaSessionNowPlayingText() {
@@ -592,6 +575,7 @@ module.exports = class DiscordRPCEmuPlugin {
   buildNowPlayingTextFromWindowsMedia(media) {
     const m = media && typeof media === "object" ? media : null;
     if (!m || !m.ok || !m.hasSession) return "";
+    if (String(m.source || "").toLowerCase() === "discord-rpc-pipe") return RPC_CUSTOM_STATUS_FALLBACK;
     const kind = String(m.kind || "").toLowerCase();
     const source = String(m.source || "").toLowerCase();
     const isNerdMode = source === "nerd-mode" || kind === "system";
@@ -624,7 +608,7 @@ module.exports = class DiscordRPCEmuPlugin {
   async queryWindowsMediaNowPlayingText() {
     if (!this.localBridgeEnabled) return "";
     const port = Number(this.localBridgePort || 21864);
-    if (!Number.isFinite(port) || port <= 0) return "";
+    if (!Number.isFinite(port) || port <= 0) return null;
     const tokenQuery = this.localBridgeToken ? `?token=${encodeURIComponent(this.localBridgeToken)}` : "";
     const urlCandidates = [
       `http://127.0.0.1:${port}/now-playing${tokenQuery}`,
@@ -646,7 +630,7 @@ module.exports = class DiscordRPCEmuPlugin {
           }
           if (!payload) {
             const win = this.api.app.getWindow?.();
-            if (!win || typeof win.fetch !== "function") return "";
+            if (!win || typeof win.fetch !== "function") return null;
             const res = await win.fetch(url);
             if (!res || !res.ok) {
               let bodyText = "";
@@ -680,9 +664,24 @@ module.exports = class DiscordRPCEmuPlugin {
       if (!payload) {
         this.lastWindowsMediaError = lastError || "Bridge request failed";
         this.debugLog("windows-media-query-failed", { error: this.lastWindowsMediaError });
+        return null;
+      }
+      if (payload.ok !== true) {
+        this.lastWindowsMediaError = String(payload.error || "Bridge returned ok=false");
+        this.debugLog("windows-media-query-failed", { error: this.lastWindowsMediaError });
+        return null;
+      }
+      if (payload.hasSession === false) {
+        this.lastWindowsMedia = null;
+        this.lastWindowsMediaAt = 0;
+        this.lastWindowsMediaError = "";
         return "";
       }
       const text = this.buildNowPlayingTextFromWindowsMedia(payload);
+      if (!text) {
+        this.lastWindowsMediaError = "Bridge returned an active session without display text";
+        return null;
+      }
       this.lastWindowsMediaError = "";
       if (text) {
         this.lastWindowsMedia = payload;
@@ -693,32 +692,33 @@ module.exports = class DiscordRPCEmuPlugin {
           appId: String(payload && payload.appId ? payload.appId : "")
         });
       }
-      if (payload && payload.ok === false) {
-        this.lastWindowsMediaError = String(payload.error || "Bridge returned ok=false");
-      } else if (!text) {
-        this.lastWindowsMediaError = "No active Windows media session";
-      }
       return text;
     } catch (error) {
       this.lastWindowsMediaError = String((error && error.message) || error || "unknown");
       this.debugLog("windows-media-query-failed", { error: this.lastWindowsMediaError });
-      return "";
+      return null;
     }
   }
 
   async getPreferredNowPlayingText() {
     const now = Date.now();
-    if (this.lastBridgeActivity && now - this.lastBridgeActivityAt < 120000) {
+    if (this.localBridgeEnabled) {
+      const fromWindowsMedia = await this.queryWindowsMediaNowPlayingText();
+      if (fromWindowsMedia === null) return null;
+      if (fromWindowsMedia) {
+        this.debugLog("source-selected", { source: "windows-media", text: fromWindowsMedia });
+        return fromWindowsMedia;
+      }
+      if (this.lastBridgeActivity) this.broadcastEvent("activityUpdate", null);
+      this.lastBridgeActivity = null;
+      this.lastBridgeActivityAt = 0;
+      this.api.storage.delete("discordRpcEmu:lastActivity");
+    } else if (this.lastBridgeActivity && now - this.lastBridgeActivityAt < 120000) {
       const fromBridge = this.buildNowPlayingTextFromActivity(this.lastBridgeActivity);
       if (fromBridge) {
         this.debugLog("source-selected", { source: "discord-rpc-bridge", text: fromBridge });
         return fromBridge;
       }
-    }
-    const fromWindowsMedia = await this.queryWindowsMediaNowPlayingText();
-    if (fromWindowsMedia) {
-      this.debugLog("source-selected", { source: "windows-media", text: fromWindowsMedia });
-      return fromWindowsMedia;
     }
     const fromMediaSession = this.getMediaSessionNowPlayingText();
     if (fromMediaSession) {
@@ -732,6 +732,7 @@ module.exports = class DiscordRPCEmuPlugin {
   async applyNowPlayingFromSources() {
     if (!this.statusSyncEnabled) return false;
     const text = await this.getPreferredNowPlayingText();
+    if (text === null) return false;
     if (!text) {
       if (!this.statusSyncOwnsStatus && !this.lastAppliedStatusText) return false;
       const restored = this.savedUserCustomStatus
@@ -759,222 +760,39 @@ module.exports = class DiscordRPCEmuPlugin {
     return ok;
   }
 
-  async setFluxerCustomStatus(text) {
+  async writeFluxerCustomStatus(customStatus) {
     const win = this.api.app.getWindow?.();
-    if (!win || typeof win.fetch !== "function") return false;
+    const url = this.getFluxerCustomStatusUrl();
     const token = this.getAuthToken();
-    const baseHeaders = {
-      Accept: "application/json",
-      "Content-Type": "application/json"
-    };
-    const headerVariants = [];
-    headerVariants.push({ ...baseHeaders });
-    if (token) {
-      headerVariants.push({ ...baseHeaders, Authorization: token });
-      headerVariants.push({ ...baseHeaders, Authorization: `Bearer ${token}` });
+    if (!win || typeof win.fetch !== "function" || !url || !token) return false;
+    try {
+      const res = await this.withPluginStatusMutation(() => win.fetch(url, {
+        method: "PATCH",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          Authorization: token
+        },
+        body: JSON.stringify({ custom_status: customStatus })
+      }));
+      return Boolean(res?.ok);
+    } catch (_) {
+      return false;
     }
+  }
 
+  async setFluxerCustomStatus(text) {
     const statusText = String(text || "").trim();
     if (!statusText) return false;
-
-    const withStatusText = (body, value) => {
-      const input = body && typeof body === "object" ? JSON.parse(JSON.stringify(body)) : {};
-      const out = input && typeof input === "object" ? input : {};
-      if (out.custom_status && typeof out.custom_status === "object") {
-        out.custom_status.text = value;
-        return out;
-      }
-      if (out.status && typeof out.status === "object") {
-        if (!out.status.custom_status || typeof out.status.custom_status !== "object") {
-          out.status.custom_status = {};
-        }
-        out.status.custom_status.text = value;
-        return out;
-      }
-      out.custom_status = { text: value };
-      return out;
-    };
-
-    const requestDefs = [];
-    if (this.cachedStatusEndpoint && this.cachedStatusEndpoint.url && this.cachedStatusEndpoint.method) {
-      requestDefs.push({
-        method: this.cachedStatusEndpoint.method,
-        url: this.cachedStatusEndpoint.url,
-        body: withStatusText(this.cachedStatusEndpoint.body, statusText)
-      });
-    }
-    requestDefs.push(
-      { method: "PATCH", url: "/api/v1/users/@me/settings", body: { custom_status: { text: statusText } } },
-      { method: "PATCH", url: "/api/v1/users/@me", body: { custom_status: { text: statusText } } },
-      { method: "PATCH", url: "/api/v1/users/@me/profile", body: { custom_status: { text: statusText } } },
-      { method: "PATCH", url: "https://web.fluxer.app/api/v1/users/@me/settings", body: { custom_status: { text: statusText } } },
-      { method: "PATCH", url: "https://web.fluxer.app/api/v1/users/@me", body: { custom_status: { text: statusText } } },
-      { method: "PATCH", url: "https://web.fluxer.app/api/v1/users/@me/profile", body: { custom_status: { text: statusText } } },
-      { method: "PATCH", url: "/api/v1/users/@me/settings", body: { status: { custom_status: { text: statusText } } } }
-    );
-
-    const seen = new Set();
-    for (const def of requestDefs) {
-      if (!def || !def.url || !def.method) continue;
-      const key = `${def.method}|${def.url}|${JSON.stringify(def.body || {})}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      for (const headers of headerVariants) {
-        try {
-          const res = await this.withPluginStatusMutation(() => win.fetch(def.url, {
-            method: def.method,
-            credentials: "include",
-            headers,
-            body: JSON.stringify(def.body || {})
-          }));
-          if (!res) continue;
-          if (res.ok) {
-            this.cachedStatusEndpoint = { method: def.method, url: def.url, body: def.body };
-            this.api.storage.set("statusSyncEndpoint", this.cachedStatusEndpoint);
-            return true;
-          }
-        } catch (_) {}
-      }
-    }
-    return false;
+    return this.writeFluxerCustomStatus({ text: statusText, expires_at: null });
   }
 
   async clearFluxerCustomStatus() {
-    const win = this.api.app.getWindow?.();
-    if (!win || typeof win.fetch !== "function") return false;
-    const token = this.getAuthToken();
-    const baseHeaders = {
-      Accept: "application/json",
-      "Content-Type": "application/json"
-    };
-    const headerVariants = [];
-    headerVariants.push({ ...baseHeaders });
-    if (token) {
-      headerVariants.push({ ...baseHeaders, Authorization: token });
-      headerVariants.push({ ...baseHeaders, Authorization: `Bearer ${token}` });
-    }
-
-    const requestDefs = [];
-    if (this.cachedStatusEndpoint && this.cachedStatusEndpoint.url && this.cachedStatusEndpoint.method) {
-      const cachedBody = this.cachedStatusEndpoint.body && typeof this.cachedStatusEndpoint.body === "object"
-        ? JSON.parse(JSON.stringify(this.cachedStatusEndpoint.body))
-        : {};
-      if (cachedBody.custom_status && typeof cachedBody.custom_status === "object") {
-        cachedBody.custom_status = null;
-      } else if (cachedBody.status && typeof cachedBody.status === "object") {
-        cachedBody.status.custom_status = null;
-      } else {
-        cachedBody.custom_status = null;
-      }
-      requestDefs.push({
-        method: this.cachedStatusEndpoint.method,
-        url: this.cachedStatusEndpoint.url,
-        body: cachedBody
-      });
-    }
-    requestDefs.push(
-      { method: "PATCH", url: "/api/v1/users/@me/settings", body: { custom_status: null } },
-      { method: "PATCH", url: "/api/v1/users/@me", body: { custom_status: null } },
-      { method: "PATCH", url: "/api/v1/users/@me/profile", body: { custom_status: null } },
-      { method: "PATCH", url: "https://web.fluxer.app/api/v1/users/@me/settings", body: { custom_status: null } },
-      { method: "PATCH", url: "https://web.fluxer.app/api/v1/users/@me", body: { custom_status: null } },
-      { method: "PATCH", url: "https://web.fluxer.app/api/v1/users/@me/profile", body: { custom_status: null } },
-      { method: "PATCH", url: "/api/v1/users/@me/settings", body: { status: { custom_status: null } } }
-    );
-
-    const seen = new Set();
-    for (const def of requestDefs) {
-      if (!def || !def.url || !def.method) continue;
-      const key = `${def.method}|${def.url}|${JSON.stringify(def.body || {})}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      for (const headers of headerVariants) {
-        try {
-          const res = await this.withPluginStatusMutation(() => win.fetch(def.url, {
-            method: def.method,
-            credentials: "include",
-            headers,
-            body: JSON.stringify(def.body || {})
-          }));
-          if (res && res.ok) {
-            return true;
-          }
-        } catch (_) {}
-      }
-    }
-    return false;
+    return this.writeFluxerCustomStatus(null);
   }
 
   async restoreFluxerCustomStatus(customStatus) {
-    const restored = this.normalizeCustomStatusValue(customStatus);
-    if (!restored) return this.clearFluxerCustomStatus();
-    const win = this.api.app.getWindow?.();
-    if (!win || typeof win.fetch !== "function") return false;
-    const token = this.getAuthToken();
-    const baseHeaders = {
-      Accept: "application/json",
-      "Content-Type": "application/json"
-    };
-    const headerVariants = [{ ...baseHeaders }];
-    if (token) {
-      headerVariants.push({ ...baseHeaders, Authorization: token });
-      headerVariants.push({ ...baseHeaders, Authorization: `Bearer ${token}` });
-    }
-
-    const applyCustomStatus = (body, value) => {
-      const input = body && typeof body === "object" ? JSON.parse(JSON.stringify(body)) : {};
-      const out = input && typeof input === "object" ? input : {};
-      if (Object.prototype.hasOwnProperty.call(out, "custom_status")) {
-        out.custom_status = value;
-        return out;
-      }
-      if (out.status && typeof out.status === "object") {
-        out.status.custom_status = value;
-        return out;
-      }
-      out.custom_status = value;
-      return out;
-    };
-
-    const requestDefs = [];
-    if (this.cachedStatusEndpoint && this.cachedStatusEndpoint.url && this.cachedStatusEndpoint.method) {
-      requestDefs.push({
-        method: this.cachedStatusEndpoint.method,
-        url: this.cachedStatusEndpoint.url,
-        body: applyCustomStatus(this.cachedStatusEndpoint.body, restored)
-      });
-    }
-    requestDefs.push(
-      { method: "PATCH", url: "/api/v1/users/@me/settings", body: { custom_status: restored } },
-      { method: "PATCH", url: "/api/v1/users/@me", body: { custom_status: restored } },
-      { method: "PATCH", url: "/api/v1/users/@me/profile", body: { custom_status: restored } },
-      { method: "PATCH", url: "https://web.fluxer.app/api/v1/users/@me/settings", body: { custom_status: restored } },
-      { method: "PATCH", url: "https://web.fluxer.app/api/v1/users/@me", body: { custom_status: restored } },
-      { method: "PATCH", url: "https://web.fluxer.app/api/v1/users/@me/profile", body: { custom_status: restored } },
-      { method: "PATCH", url: "/api/v1/users/@me/settings", body: { status: { custom_status: restored } } }
-    );
-
-    const seen = new Set();
-    for (const def of requestDefs) {
-      if (!def || !def.url || !def.method) continue;
-      const key = `${def.method}|${def.url}|${JSON.stringify(def.body || {})}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      for (const headers of headerVariants) {
-        try {
-          const res = await this.withPluginStatusMutation(() => win.fetch(def.url, {
-            method: def.method,
-            credentials: "include",
-            headers,
-            body: JSON.stringify(def.body || {})
-          }));
-          if (res && res.ok) {
-            return true;
-          }
-        } catch (_) {}
-      }
-    }
-    return false;
+    return this.writeFluxerCustomStatus(this.normalizeCustomStatusValue(customStatus));
   }
 
   getBridgeState() {
@@ -1177,6 +995,17 @@ module.exports = class DiscordRPCEmuPlugin {
 
   maybeCaptureActivity(message) {
     const data = message && typeof message === "object" ? message.data || message : null;
+    const command = String(message?.cmd || "").toUpperCase();
+    const cleared = command === "CLEAR_ACTIVITY" ||
+      (data && Object.prototype.hasOwnProperty.call(data, "activity") && data.activity === null) ||
+      (data && Array.isArray(data.activities) && data.activities.length === 0);
+    if (cleared) {
+      this.lastBridgeActivity = null;
+      this.lastBridgeActivityAt = 0;
+      this.api.storage.delete("discordRpcEmu:lastActivity");
+      this.broadcastEvent("activityUpdate", null);
+      return this.applyNowPlayingFromSources().catch(() => false);
+    }
     const activity =
       (data && data.activity) ||
       (data && data.activities && Array.isArray(data.activities) && data.activities[0]) ||
@@ -1186,7 +1015,7 @@ module.exports = class DiscordRPCEmuPlugin {
     this.lastBridgeActivityAt = Date.now();
     this.api.storage.set("discordRpcEmu:lastActivity", activity);
     this.broadcastEvent("activityUpdate", activity);
-    this.applyNowPlayingFromSources().catch(() => {});
+    return this.applyNowPlayingFromSources().catch(() => false);
   }
 
   connectBridge() {

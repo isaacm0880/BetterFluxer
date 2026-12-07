@@ -38,6 +38,7 @@
     "rcedit": "^5.0.2"
   },
   "dependencies": {
+    "@electron/asar": "^3.4.1",
     "undici": "^7.22.0"
   }
 }

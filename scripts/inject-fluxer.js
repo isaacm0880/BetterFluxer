@@ -13,6 +13,8 @@ const {
   writeBootstrap,
   collectInlinePlugins,
   patchPreload,
+  hasPackedPreload,
+  patchPackedPreload,
   patchMainIpcHandlers,
   patchPackagedMainBundle,
   resolveSourceDesktopMainBundle,
@@ -66,16 +68,17 @@ async function main() {
   });
 
   const paths = resolvePaths(appPath);
-  ensureFileExists(paths.preloadPath, "Fluxer preload entry");
+  const packed = !fs.existsSync(paths.preloadPath) && hasPackedPreload(paths);
+  if (!packed) ensureFileExists(paths.preloadPath, "Fluxer preload entry");
 
   // eslint-disable-next-line no-console
   console.log(`[BetterFluxer] Target app: ${appPath}`);
   // eslint-disable-next-line no-console
   console.log(`[BetterFluxer] Source root: ${sourceRoot}`);
   // eslint-disable-next-line no-console
-  console.log(`[BetterFluxer] Preload: ${paths.preloadPath}`);
+  console.log(`[BetterFluxer] Preload: ${packed ? `${paths.asarPath}/${paths.packedPreloadEntry}` : paths.preloadPath}`);
   // eslint-disable-next-line no-console
-  console.log(`[BetterFluxer] Inject dir: ${paths.injectedRoot}`);
+  if (!packed) console.log(`[BetterFluxer] Inject dir: ${paths.injectedRoot}`);
 
   if (dryRun) {
     // eslint-disable-next-line no-console
@@ -83,9 +86,9 @@ async function main() {
     return;
   }
 
-  copyRuntime(sourceRoot, paths.injectedRoot);
-  const launcherPath = ensureLinuxSafeLauncher(appPath);
-  writeBootstrap(paths.bootstrapPath);
+  if (!packed) copyRuntime(sourceRoot, paths.injectedRoot);
+  const launcherPath = packed ? null : ensureLinuxSafeLauncher(appPath);
+  if (!packed) writeBootstrap(paths.bootstrapPath);
   const inlinePlugins = collectInlinePlugins(sourceRoot);
   const betterFluxerVersion = getBetterFluxerVersion(sourceRoot);
   const betterFluxerChecksum = computeInjectorChecksum(betterFluxerVersion, inlinePlugins);
@@ -94,9 +97,9 @@ async function main() {
   const storeIndexSnapshot = await buildStoreIndexSnapshot(storeIndexUrl);
   // eslint-disable-next-line no-console
   console.log(`[BetterFluxer] Store snapshot items: ${storeIndexSnapshot.length}`);
-  const mainPatchResult = patchMainIpcHandlers(paths.mainIpcHandlersPath, paths.backupMainIpcHandlersPath);
+  const mainPatchResult = packed ? { skipped: true } : patchMainIpcHandlers(paths.mainIpcHandlersPath, paths.backupMainIpcHandlersPath);
   let packagedMainPatchResult = { changed: false, skipped: true, reason: "non-linux" };
-  if (process.platform === "linux") {
+  if (!packed && process.platform === "linux") {
     const sourceDesktopMainBundle = resolveSourceDesktopMainBundle(sourceRoot);
     if (!sourceDesktopMainBundle) {
       throw new Error(
@@ -110,14 +113,17 @@ async function main() {
       sourceRoot
     );
   }
-  const patchResult = patchPreload(paths.preloadPath, paths.backupPreloadPath, inlinePlugins, {
+  const patchOptions = {
     enableIpcBridge: mainPatchResult && mainPatchResult.skipped !== true,
     storeIndexSnapshot,
     betterFluxerVersion,
     betterFluxerChecksum,
     customSplashIconDataUrl: String(args["custom-splash-icon-data-url"] || defaultSplashIconDataUrl),
     customSplashPulseColor: String(args["custom-splash-pulse-color"] || defaultSplashPulseColor)
-  });
+  };
+  const patchResult = packed
+    ? await patchPackedPreload(paths, inlinePlugins, patchOptions)
+    : patchPreload(paths.preloadPath, paths.backupPreloadPath, inlinePlugins, patchOptions);
 
   // eslint-disable-next-line no-console
   console.log(
