@@ -1,6 +1,7 @@
 const fs = require("fs");
 const path = require("path");
 const { spawnSync } = require("child_process");
+const { stageRuntimeDependencies } = require("./lib/stage-runtime-dependencies");
 
 function copyRecursive(src, dest) {
   fs.cpSync(src, dest, { recursive: true, force: true });
@@ -162,6 +163,7 @@ function createStage(root, outDir) {
   copyPluginsIntoStage(root, stageRoot);
   copyRecursive(path.join(root, "src"), path.join(stageRoot, "src"));
   copyRecursive(path.join(root, "docs"), path.join(stageRoot, "docs"));
+  stageRuntimeDependencies(root, stageRoot);
   copyLinuxInjectorPatchAssets(root, stageRoot);
 
   const rootReadme = path.join(root, "README.md");

@@ -19,6 +19,9 @@ const {
   writeBootstrap,
   collectInlinePlugins,
   patchPreload,
+  hasPackedPreload,
+  patchPackedPreload,
+  unpatchPackedPreload,
   unpatchPreload,
   patchMainIpcHandlers,
   unpatchMainIpcHandlers,
@@ -181,7 +184,7 @@ function isValidFluxerAppPath(appPath) {
   if (!appPath) return false;
   const normalized = path.resolve(appPath);
   const preloadPath = resolvePaths(normalized).preloadPath;
-  return fs.existsSync(preloadPath);
+  return fs.existsSync(preloadPath) || hasPackedPreload(resolvePaths(normalized));
 }
 
 function collectAncestorDirs(inputPath) {
@@ -212,8 +215,9 @@ function detectFluxerAppPathFromCandidates(candidates) {
 function canWriteToAppPath(appPath) {
   if (!appPath) return false;
   try {
-    const preloadPath = resolvePaths(appPath).preloadPath;
-    fs.accessSync(preloadPath, fs.constants.W_OK);
+    const paths = resolvePaths(appPath);
+    fs.accessSync(fs.existsSync(paths.preloadPath) ? paths.preloadPath : paths.asarPath, fs.constants.W_OK);
+    if (!fs.existsSync(paths.preloadPath)) fs.accessSync(paths.resourcesPath, fs.constants.W_OK);
     return true;
   } catch (_) {
     return false;
@@ -646,7 +650,7 @@ function fileExists(targetPath) {
   }
 }
 
-function launchFluxerApp({ appPath, launcherPath }) {
+function launchFluxerApp({ appPath, launcherPath, packed = false }) {
   const resolvedAppPath = appPath ? path.resolve(appPath) : "";
   if (!resolvedAppPath) {
     return { launched: false, message: "No appPath available to launch Fluxer." };
@@ -674,10 +678,11 @@ function launchFluxerApp({ appPath, launcherPath }) {
   }
 
   if (process.platform === "linux") {
-    const candidates = [
+    const candidates = packed ? [path.join(resolvedAppPath, "fluxer")] : [
       launcherPath && path.resolve(launcherPath),
       path.join(resolvedAppPath, "fluxer-launch.sh"),
-      path.join(resolvedAppPath, "AppRun")
+      path.join(resolvedAppPath, "AppRun"),
+      path.join(resolvedAppPath, "fluxer")
     ].filter(Boolean);
     const command = candidates.find((candidate) => fileExists(candidate));
     if (!command) {
@@ -702,14 +707,11 @@ function resolveTarget(options = {}) {
   return { installRoot, versions, appPath };
 }
 
-function getPackedPreloadPath(appPath) {
-  return path.join(appPath, "resources", "app.asar", "src-electron", "dist", "preload", "index.js");
-}
-
 function appPathHasInjectablePreload(appPath) {
   if (!appPath) return false;
   try {
-    return fs.existsSync(resolvePaths(appPath).preloadPath);
+    const paths = resolvePaths(appPath);
+    return fs.existsSync(paths.preloadPath) || hasPackedPreload(paths);
   } catch (_) {
     return false;
   }
@@ -810,14 +812,8 @@ async function runInject(options = {}) {
     target.appPath = injectableAppPath;
   }
   const paths = resolvePaths(target.appPath);
-  if (!fs.existsSync(paths.preloadPath)) {
-    const packedPreloadPath = getPackedPreloadPath(target.appPath);
-    if (fs.existsSync(packedPreloadPath)) {
-      throw new Error(
-        `Fluxer preload exists only inside app.asar (packed build): ${packedPreloadPath}. ` +
-          "This build layout is not patchable with BetterFluxer injector yet. Install a standard Fluxer desktop build that includes app.asar.unpacked."
-      );
-    }
+  const packed = !fs.existsSync(paths.preloadPath) && hasPackedPreload(paths);
+  if (!packed && !fs.existsSync(paths.preloadPath)) {
     throw new Error(
       `Fluxer preload entry not found: ${paths.preloadPath}. ` +
         "Try clearing the Version field in the injector so it auto-selects the newest installed app-* folder."
@@ -828,28 +824,31 @@ async function runInject(options = {}) {
       "Target preload is not writable. If Fluxer runs as AppImage, install/extract it to a writable folder and use --app-path."
     );
   }
-  copyRuntime(SOURCE_ROOT, paths.injectedRoot);
-  const launcherPath = ensureLinuxSafeLauncher(target.appPath);
-  writeBootstrap(paths.bootstrapPath);
+  if (!packed) copyRuntime(SOURCE_ROOT, paths.injectedRoot);
+  const launcherPath = packed ? null : ensureLinuxSafeLauncher(target.appPath);
+  if (!packed) writeBootstrap(paths.bootstrapPath);
   const inlinePlugins = collectInlinePlugins(SOURCE_ROOT);
   const betterFluxerVersion = resolveBetterFluxerVersion(options && options.betterFluxerVersion);
   const betterFluxerChecksum = computeInjectorChecksum(betterFluxerVersion, inlinePlugins);
   const storeIndexSnapshot = await buildStoreIndexSnapshot(DEFAULT_STORE_INDEX_URL);
   console.log(`[BetterFluxer] Store snapshot items: ${storeIndexSnapshot.length}`);
-  const mainPatchResult = patchMainIpcHandlers(paths.mainIpcHandlersPath, paths.backupMainIpcHandlersPath);
-  const patchResult = patchPreload(paths.preloadPath, paths.backupPreloadPath, inlinePlugins, {
+  const mainPatchResult = packed ? { skipped: true } : patchMainIpcHandlers(paths.mainIpcHandlersPath, paths.backupMainIpcHandlersPath);
+  const patchOptions = {
     enableIpcBridge: mainPatchResult && mainPatchResult.skipped !== true,
     storeIndexSnapshot,
     betterFluxerVersion,
     betterFluxerChecksum,
     customSplashIconDataUrl: String((options && options.customSplashIconDataUrl) || DEFAULT_CUSTOM_SPLASH_ICON_DATA_URL),
     customSplashPulseColor: String((options && options.customSplashPulseColor) || DEFAULT_CUSTOM_SPLASH_PULSE_COLOR)
-  });
+  };
+  const patchResult = packed
+    ? await patchPackedPreload(paths, inlinePlugins, patchOptions)
+    : patchPreload(paths.preloadPath, paths.backupPreloadPath, inlinePlugins, patchOptions);
   const status = await readStatus(target);
   let relaunch = { launched: false, message: "Skipped relaunch." };
   try {
     if (!status.fluxerRunning) {
-      relaunch = launchFluxerApp({ appPath: target.appPath, launcherPath });
+      relaunch = launchFluxerApp({ appPath: target.appPath, launcherPath, packed });
     } else {
       relaunch = { launched: false, message: "Fluxer already running; relaunch skipped." };
     }
@@ -885,15 +884,19 @@ async function runUninject(options = {}) {
     appPath: statusBefore.appPath
   };
   const paths = resolvePaths(target.appPath);
+  const packed = !fs.existsSync(paths.preloadPath) && hasPackedPreload(paths);
   if (!canWriteToAppPath(target.appPath)) {
     throw new Error(
       "Target preload is not writable. If Fluxer runs as AppImage, install/extract it to a writable folder and use --app-path."
     );
   }
-  unpatchPreload(paths.preloadPath, paths.backupPreloadPath);
-  unpatchMainIpcHandlers(paths.mainIpcHandlersPath, paths.backupMainIpcHandlersPath);
+  if (packed) unpatchPackedPreload(paths);
+  else {
+    unpatchPreload(paths.preloadPath, paths.backupPreloadPath);
+    unpatchMainIpcHandlers(paths.mainIpcHandlersPath, paths.backupMainIpcHandlersPath);
+  }
   const fs = require("fs");
-  if (fs.existsSync(paths.injectedRoot)) {
+  if (!packed && fs.existsSync(paths.injectedRoot)) {
     fs.rmSync(paths.injectedRoot, { recursive: true, force: true });
   }
   const status = await readStatus(target);

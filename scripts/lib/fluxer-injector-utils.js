@@ -98,7 +98,7 @@ function getInstalledVersions(installRoot) {
 
 function isFluxerAppFolder(appPath) {
   const preloadPath = path.join(appPath, "resources", "app.asar.unpacked", "src-electron", "dist", "preload", "index.js");
-  return fs.existsSync(preloadPath);
+  return fs.existsSync(preloadPath) || fs.existsSync(path.join(appPath, "resources", "app.asar"));
 }
 
 function getFluxerAppPath(options = {}) {
@@ -146,6 +146,7 @@ function resolvePaths(appPath) {
   const backupMainIpcHandlersPath = `${mainIpcHandlersPath}.betterfluxer.bak`;
   const injectedRoot = path.join(unpackedPath, "betterfluxer");
   const bootstrapPath = path.join(injectedRoot, "bootstrap.js");
+  const packedPreloadEntry = "dist/preload/index.cjs";
   return {
     resourcesPath,
     asarPath,
@@ -158,8 +159,78 @@ function resolvePaths(appPath) {
     mainIpcHandlersPath,
     backupMainIpcHandlersPath,
     injectedRoot,
-    bootstrapPath
+    bootstrapPath,
+    packedPreloadEntry
   };
+}
+
+function getAsar() {
+  try { return require("@electron/asar"); }
+  catch (_) { throw new Error("Packed Fluxer support requires @electron/asar. Run npm install in BetterFluxer."); }
+}
+
+function hasPackedPreload(paths) {
+  if (!fs.existsSync(paths.asarPath)) return false;
+  try { getAsar().statFile(paths.asarPath, paths.packedPreloadEntry); return true; }
+  catch (_) { return false; }
+}
+
+function listArchiveEntries(header) {
+  const entries = [];
+  function visit(node, prefix) {
+    for (const [name, value] of Object.entries(node.files || {})) {
+      const relative = prefix ? `${prefix}/${name}` : name;
+      entries.push({ relative, value });
+      if (value.files) visit(value, relative);
+    }
+  }
+  visit(header, "");
+  return entries;
+}
+
+async function patchPackedPreload(paths, inlinePlugins, options = {}) {
+  const asar = getAsar();
+  ensureFileExists(paths.asarPath, "Fluxer archive");
+  if (!hasPackedPreload(paths)) throw new Error(`Packed preload not found: ${paths.packedPreloadEntry}`);
+  if (!fs.existsSync(paths.backupAsarPath)) fs.copyFileSync(paths.asarPath, paths.backupAsarPath);
+  const original = paths.backupAsarPath;
+  const originalEntries = listArchiveEntries(asar.getRawHeader(original).header);
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "betterfluxer-packed-"));
+  const extracted = path.join(tempRoot, "app");
+  const sourceAsar = path.join(tempRoot, "original.asar");
+  const stagedAsar = path.join(tempRoot, "app.asar");
+  try {
+    fs.copyFileSync(original, sourceAsar);
+    fs.symlinkSync(paths.unpackedPath, `${sourceAsar}.unpacked`, "dir");
+    asar.extractAll(sourceAsar, extracted);
+    const preload = path.join(extracted, ...paths.packedPreloadEntry.split("/"));
+    const patchResult = patchPreload(preload, `${preload}.betterfluxer.bak`, inlinePlugins, options);
+    const streams = originalEntries.map(({ relative, value }) => {
+      const filename = path.join(extracted, ...relative.split("/"));
+      if (value.files) return { path: relative, type: "directory", unpacked: Boolean(value.unpacked) };
+      if (value.link) return { path: relative, type: "link", symlink: value.link, unpacked: Boolean(value.unpacked), stat: fs.lstatSync(filename) };
+      return { path: relative, type: "file", unpacked: Boolean(value.unpacked), stat: fs.statSync(filename), streamGenerator: () => fs.createReadStream(filename) };
+    });
+    await asar.createPackageFromStreams(stagedAsar, streams);
+    const stagedEntries = listArchiveEntries(asar.getRawHeader(stagedAsar).header);
+    if (stagedEntries.length !== originalEntries.length || stagedEntries.some((entry, i) => entry.relative !== originalEntries[i].relative || Boolean(entry.value.unpacked) !== Boolean(originalEntries[i].value.unpacked))) {
+      throw new Error("Repacked archive did not preserve its entries and unpacked flags");
+    }
+    fs.copyFileSync(stagedAsar, `${paths.asarPath}.betterfluxer.tmp`);
+    fs.renameSync(`${paths.asarPath}.betterfluxer.tmp`, paths.asarPath);
+    asar.uncache(paths.asarPath);
+    return patchResult;
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+}
+
+function unpatchPackedPreload(paths) {
+  if (!fs.existsSync(paths.backupAsarPath)) return { restoredFromBackup: false };
+  fs.copyFileSync(paths.backupAsarPath, `${paths.asarPath}.betterfluxer.tmp`);
+  fs.renameSync(`${paths.asarPath}.betterfluxer.tmp`, paths.asarPath);
+  getAsar().uncache(paths.asarPath);
+  return { restoredFromBackup: true };
 }
 
 function resolveSourceDesktopMainBundle(sourceRoot) {
@@ -521,8 +592,13 @@ async function buildStoreIndexSnapshot(indexUrl) {
   return snapshot;
 }
 
+function transpileBundledPluginSource(source) {
+  return String(source || "").replace(/^\s*export\s+default\s+/m, "module.exports = ");
+}
+
 function buildRequireSnippet(inlinePlugins, options = {}) {
   const payload = JSON.stringify(inlinePlugins);
+  const factories = inlinePlugins.map((plugin) => `(function(module, exports) {\n${transpileBundledPluginSource(plugin.code)}\n})`).join(",\n");
   const storeIndexSnapshot = JSON.stringify(Array.isArray(options.storeIndexSnapshot) ? options.storeIndexSnapshot : []);
   const enableIpcBridge = options && options.enableIpcBridge === true;
   const customSplashIconDataUrl = JSON.stringify(String((options && options.customSplashIconDataUrl) || ""));
@@ -541,6 +617,8 @@ try {
     const BETTERFLUXER_VERSION = ${betterFluxerVersion};
     const BETTERFLUXER_CHECKSUM = ${betterFluxerChecksum};
     let defs = ${payload};
+    const bundledFactories = [${factories}];
+    defs.forEach((def, index) => { def.factory = bundledFactories[index]; });
     const runtime = {
       plugins: [],
       storePrefix: "betterfluxer:",
@@ -1462,7 +1540,7 @@ try {
         const id = String(def.id);
         if (seen.has(id)) {
           const idx = out.findIndex((x) => x.id === id);
-          if (idx !== -1) out[idx] = def;
+          if (idx !== -1 && typeof out[idx].factory !== "function") out[idx] = def;
           return;
         }
         seen.add(id);
@@ -1665,85 +1743,15 @@ try {
     }
 
     async function installStorePlugin(item) {
-      const target = item || {};
-      try {
-        if (typeof target.code === "string" && target.code.trim()) {
-          const def = {
-            id: String(target.id || stripJsExtension(target.name || "plugin-" + randomId())),
-            code: String(target.code),
-            name: String(target.name || target.id || "plugin"),
-            url: target.url ? normalizeRemoteUrl(String(target.url)) : null
-          };
-          upsertStoredPluginDef(def);
-          const ok = applyPluginDefinition(def, true);
-          showToast(ok ? "Plugin installed: " + def.id : "Plugin install failed: " + def.id, ok ? "success" : "error");
-          return ok;
-        }
-
-        const manifestUrl = target.manifest ? normalizeRemoteUrl(String(target.manifest)) : "";
-        let resolvedId = String(target.id || stripJsExtension(target.name || "plugin-" + randomId()));
-        let resolvedName = String(target.name || resolvedId);
-        let resolvedUrl = target.url ? normalizeRemoteUrl(String(target.url)) : "";
-
-        if (manifestUrl) {
-          const manifest = await fetchThroughProxy(manifestUrl, "json");
-          resolvedId = String(manifest.id || resolvedId);
-          resolvedName = String(manifest.name || resolvedName);
-          const main = String(manifest.main || "index.js");
-          resolvedUrl = normalizeRemoteUrl(new URL(main, manifestUrl).toString());
-        }
-
-        if (!resolvedUrl) return false;
-        const code = await fetchThroughProxy(resolvedUrl, "text");
-        const def = {
-          id: resolvedId,
-          code,
-          name: resolvedName,
-          url: resolvedUrl
-        };
-        upsertStoredPluginDef(def);
-        const ok = applyPluginDefinition(def, true);
-        showToast(ok ? "Plugin installed: " + def.id : "Plugin install failed: " + def.id, ok ? "success" : "error");
-        return ok;
-      } catch (error) {
-        runtime.store.error = String((error && error.message) || error || "Install failed");
-        showToast("Plugin install failed", "error");
-        return false;
-      }
+      runtime.store.error = "Downloaded plugins cannot run in Fluxer's preload because it disallows runtime code generation. Add the plugin to BetterFluxer's bundled plugins and reinject.";
+      showToast(runtime.store.error, "error");
+      return false;
     }
 
     async function installManualPlugin(nameInput, codeInput) {
-      const code = String(codeInput || "");
-      const trimmedCode = code.trim();
-      if (!trimmedCode) {
-        runtime.ui.manualInstallMessage = "Plugin JS is required.";
-        return false;
-      }
-
-      const name = String(nameInput || "").trim();
-      const baseId = stripJsExtension(name || "manual-plugin-" + randomId())
-        .toLowerCase()
-        .replace(/[^a-z0-9_-]+/g, "-")
-        .replace(/^-+|-+$/g, "");
-      const pluginId = makeUniquePluginId(baseId || "manual-plugin-" + randomId());
-
-      const def = {
-        id: pluginId,
-        name: name || pluginId,
-        code: trimmedCode,
-        url: null
-      };
-
-      upsertStoredPluginDef(def);
-      const ok = applyPluginDefinition(def, true);
-      runtime.ui.manualInstallMessage = ok
-        ? "Installed plugin: " + def.name
-        : "Install failed. Check console for details.";
-      showToast(
-        ok ? "Plugin installed: " + String(def.name || def.id) : "Plugin install failed: " + String(def.name || def.id),
-        ok ? "success" : "error"
-      );
-      return ok;
+      runtime.ui.manualInstallMessage = "Manual plugins cannot run in Fluxer's preload. Add the plugin to BetterFluxer's bundled plugins and reinject.";
+      showToast(runtime.ui.manualInstallMessage, "error");
+      return false;
     }
 
     class BaseDOMClass {
@@ -2202,14 +2210,6 @@ try {
       return runtime.plugins.find((plugin) => plugin.id === pluginId) || null;
     }
 
-    function transpilePluginSource(source) {
-      const code = String(source || "");
-      if (/^\s*export\s+default\s+/m.test(code)) {
-        return code.replace(/^\s*export\s+default\s+/m, "module.exports = ");
-      }
-      return code;
-    }
-
     function normalizePluginExport(rawExport, api) {
       const exported =
         rawExport && typeof rawExport === "object" && "default" in rawExport ? rawExport.default : rawExport;
@@ -2244,9 +2244,10 @@ try {
     function startPlugin(def) {
       try {
         const module = { exports: {} };
-        const source = transpilePluginSource(def.code);
-        const fn = new Function("module", "exports", source);
-        fn(module, module.exports);
+        if (typeof def.factory !== "function") {
+          throw new Error("Store and manually installed plugins require runtime code generation, which Fluxer's preload disallows. Bundle the plugin with BetterFluxer and reinject.");
+        }
+        def.factory(module, module.exports);
         const patcher = createPatcher();
         const api = {
           pluginId: def.id,
@@ -3822,8 +3823,9 @@ function unpatchMainIpcHandlers(mainIpcHandlersPath, backupMainIpcHandlersPath) 
 
 function getInjectionStatus(appPath) {
   const paths = resolvePaths(appPath);
-  const preloadExists = fs.existsSync(paths.preloadPath);
-  const backupExists = fs.existsSync(paths.backupPreloadPath);
+  const packed = !fs.existsSync(paths.preloadPath) && hasPackedPreload(paths);
+  const preloadExists = packed || fs.existsSync(paths.preloadPath);
+  const backupExists = packed ? fs.existsSync(paths.backupAsarPath) : fs.existsSync(paths.backupPreloadPath);
   const runtimeExists = fs.existsSync(paths.injectedRoot);
   const mainIpcExists = fs.existsSync(paths.mainIpcHandlersPath);
   const mainIpcBackupExists = fs.existsSync(paths.backupMainIpcHandlersPath);
@@ -3831,7 +3833,7 @@ function getInjectionStatus(appPath) {
   let hasMainIpcSnippet = false;
 
   if (preloadExists) {
-    const source = fs.readFileSync(paths.preloadPath, "utf8");
+    const source = packed ? getAsar().extractFile(paths.asarPath, paths.packedPreloadEntry).toString("utf8") : fs.readFileSync(paths.preloadPath, "utf8");
     hasInjectionSnippet = source.includes(INJECTION_START) && source.includes(INJECTION_END);
   }
   if (mainIpcExists) {
@@ -3841,12 +3843,13 @@ function getInjectionStatus(appPath) {
 
   return {
     appPath,
+    packed,
     preloadExists,
     backupExists,
     mainIpcExists,
     mainIpcBackupExists,
     runtimeExists,
-    injected: hasInjectionSnippet && runtimeExists,
+    injected: hasInjectionSnippet && (packed || runtimeExists),
     mainIpcInjected: hasMainIpcSnippet
   };
 }
@@ -3872,6 +3875,9 @@ module.exports = {
   ensureLinuxSafeLauncher,
   writeBootstrap,
   collectInlinePlugins,
+  hasPackedPreload,
+  patchPackedPreload,
+  unpatchPackedPreload,
   resolveSourceDesktopMainBundle,
   buildStoreIndexSnapshot,
   patchPreload,

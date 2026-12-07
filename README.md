@@ -9,7 +9,51 @@ Main features:
 - Per-plugin persistent storage
 - Injected settings UI inside Fluxer settings panel
 - Dynamic plugin settings integration (`getSettingsSchema` + `setSettingValue`) with live apply
-- Plugin store support (remote index + install/remove)
+- Bundled plugins loaded without runtime code generation
+
+Tested with Fluxer desktop `2026.1129.234430-1` on Linux. This build uses a packed `resources/app.asar` and loads its main window from `dist/preload/index.cjs`.
+
+## Linux install and injection
+
+Install Node.js and npm, then install BetterFluxer's dependencies:
+
+```bash
+git clone https://github.com/isaacm0880/BetterFluxer.git
+cd BetterFluxer
+git switch fluxer-asar-support
+npm ci
+```
+
+Close Fluxer before injection. For a pacman-managed install at `/usr/lib/fluxer`, make a writable copy and inject that copy:
+
+```bash
+mkdir -p "$HOME/.local/opt/fluxer-betterfluxer"
+cp -a /usr/lib/fluxer/. "$HOME/.local/opt/fluxer-betterfluxer/"
+npm run inject -- --app-path="$HOME/.local/opt/fluxer-betterfluxer"
+"$HOME/.local/opt/fluxer-betterfluxer/fluxer"
+```
+
+To remove BetterFluxer, close the copied client and restore its original archive:
+
+```bash
+npm run uninject -- --app-path="$HOME/.local/opt/fluxer-betterfluxer"
+```
+
+Packed injection backs up `resources/app.asar` as `resources/app.asar.betterfluxer.bak`, preserves the archive's unpacked entries, and patches only the main window preload. Reinjecting uses that original backup. Older Fluxer installs with an unpacked preload remain supported; their preload is backed up as `index.js.betterfluxer.bak`.
+
+## Local bridge and RPC status
+
+Start the bridge from this checkout in a separate terminal:
+
+```bash
+npm run bridge:start
+```
+
+On Linux, `npm run bridge:install` installs a per-user autostart entry. The bridge listens on `127.0.0.1:21864` and writes its token to `~/.config/BetterFluxer/data/bridge-token.txt`. In Fluxer, open BetterFluxer settings for **Discord RPC Emu**, enable the local bridge and status sync, and enter that token and port `21864`. Start the bridge before an RPC app such as Playden so it can capture the app's `discord-ipc-*` connection.
+
+Fluxer `2026.1129.234430-1` does not expose a native rich activity card publishing path for this integration. DiscordRPCEmu publishes RPC as a Fluxer custom status (`🎮 Codex · Running wild — burning all those tokens`) and restores the previous custom status when RPC clears or its sender disconnects. A temporary bridge request failure leaves the current status in place. RPC artwork and timestamps are retained in the captured activity, but do not appear in the custom status.
+
+Fluxer's preload disallows runtime code generation. Bundled plugins are compiled into callable factories during injection; store-downloaded and manually installed plugins cannot run on this build. Add a plugin to the bundled plugin sources and reinject instead.
 
 Docs index: [`docs/README.md`](./docs/README.md)
 
@@ -81,11 +125,8 @@ Default install roots auto-detected by OS:
 
 ## What injection modifies
 
-- `resources/app.asar.unpacked/src-electron/dist/preload/index.js`
-  - backup: `index.js.betterfluxer.bak`
-- `resources/app.asar.unpacked/betterfluxer/`
-
-If Fluxer only has packed `app.asar` without `app.asar.unpacked` preload, injection is not supported.
+- Packed layout: `resources/app.asar/dist/preload/index.cjs`, with `resources/app.asar.betterfluxer.bak` holding the original archive.
+- Older unpacked layout: `resources/app.asar.unpacked/src-electron/dist/preload/index.js`, backed up as `index.js.betterfluxer.bak`, plus `resources/app.asar.unpacked/betterfluxer/`.
 
 ## Repo layout
 

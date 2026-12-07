@@ -393,15 +393,27 @@ function normalizeNowPlayingPayload(payload, source) {
   const playbackStatus = String(p.playbackStatus || p.status || "").trim();
   const positionRaw = p.positionMs != null ? p.positionMs : p.position;
   const durationRaw = p.durationMs != null ? p.durationMs : p.duration != null ? p.duration : p.length;
-  const positionMs = Number.isFinite(Number(positionRaw)) ? Math.max(0, Number(positionRaw)) : null;
-  const durationMs = Number.isFinite(Number(durationRaw)) ? Math.max(0, Number(durationRaw)) : null;
+  const positionMs = positionRaw != null && Number.isFinite(Number(positionRaw)) ? Math.max(0, Number(positionRaw)) : null;
+  const durationMs = durationRaw != null && Number.isFinite(Number(durationRaw)) ? Math.max(0, Number(durationRaw)) : null;
   const hasSession = Boolean(title || artist || albumTitle);
+  const rawAssets = p.assets && typeof p.assets === "object" ? p.assets : null;
+  const assets = rawAssets ? {
+    large_image: String(rawAssets.large_image || ""),
+    large_text: String(rawAssets.large_text || ""),
+    small_image: String(rawAssets.small_image || ""),
+    small_text: String(rawAssets.small_text || "")
+  } : null;
+  const rawTimestamps = p.timestamps && typeof p.timestamps === "object" ? p.timestamps : null;
+  const timestamps = rawTimestamps ? {
+    start: rawTimestamps.start != null && Number.isFinite(Number(rawTimestamps.start)) ? Number(rawTimestamps.start) : null,
+    end: rawTimestamps.end != null && Number.isFinite(Number(rawTimestamps.end)) ? Number(rawTimestamps.end) : null
+  } : null;
   return {
     ok: true,
     hasSession,
     source: String(source || "unknown"),
     kind: String(p.kind || "media"),
-    activityType: Number.isFinite(Number(p.activityType)) ? Number(p.activityType) : null,
+    activityType: p.activityType != null && Number.isFinite(Number(p.activityType)) ? Number(p.activityType) : null,
     title,
     artist,
     albumTitle,
@@ -411,7 +423,9 @@ function normalizeNowPlayingPayload(payload, source) {
     durationMs,
     name: String(p.name || "").trim(),
     details: String(p.details || "").trim(),
-    state: String(p.state || "").trim()
+    state: String(p.state || "").trim(),
+    assets,
+    timestamps
   };
 }
 
@@ -558,7 +572,7 @@ async function queryTunaNowPlaying(state) {
   const filePath = getTunaJsonPath();
   try {
     if (!fs.existsSync(filePath)) {
-      return { ok: false, error: `Tuna file not found: ${filePath}` };
+      return { ok: true, hasSession: false, source: "tuna-file" };
     }
     const raw = fs.readFileSync(filePath, "utf8");
     const parsed = raw ? JSON.parse(raw) : null;
@@ -590,6 +604,7 @@ async function queryTunaNowPlaying(state) {
     }
     return normalized;
   } catch (error) {
+    if (error && error.code === "ENOENT") return { ok: true, hasSession: false, source: "tuna-file" };
     return { ok: false, error: String((error && error.message) || error || "Tuna parse failed") };
   }
 }
@@ -605,11 +620,11 @@ function handleDiscordRpcMessage(message, state, socket) {
     const name = String(activity.name || "").trim();
     const details = String(activity.details || "").trim();
     const stateText = String(activity.state || "").trim();
-    const activityType = Number.isFinite(Number(activity.type)) ? Number(activity.type) : null;
+    const activityType = activity.type != null && Number.isFinite(Number(activity.type)) ? Number(activity.type) : null;
     const kind = activityType === 0 ? "game" : "media";
     const timestamps = activity.timestamps && typeof activity.timestamps === "object" ? activity.timestamps : null;
-    const startMs = timestamps && Number.isFinite(Number(timestamps.start)) ? Number(timestamps.start) : null;
-    const endMs = timestamps && Number.isFinite(Number(timestamps.end)) ? Number(timestamps.end) : null;
+    const startMs = timestamps && timestamps.start != null && Number.isFinite(Number(timestamps.start)) ? Number(timestamps.start) : null;
+    const endMs = timestamps && timestamps.end != null && Number.isFinite(Number(timestamps.end)) ? Number(timestamps.end) : null;
     const now = Date.now();
     const positionMs = startMs != null ? Math.max(0, now - startMs) : null;
     const durationMs = startMs != null && endMs != null && endMs > startMs ? endMs - startMs : null;
@@ -627,15 +642,17 @@ function handleDiscordRpcMessage(message, state, socket) {
         durationMs,
         name,
         details,
-        state: stateText
+        state: stateText,
+        assets: activity.assets,
+        timestamps: activity.timestamps
       },
       "discord-rpc-pipe"
     );
-    state.lastRpcActivity = {
+    state.rpcActivities.delete(socket);
+    state.rpcActivities.set(socket, {
       raw: activity,
       normalized: payload
-    };
-    state.lastRpcActivityAt = Date.now();
+    });
     console.log(`[BetterFluxer Bridge] RPC activity captured: ${formatNowPlayingForLog(payload)}`);
     if (socket && !socket.destroyed) {
       safeSocketWrite(socket, makeRpcFrame(1, { cmd: "SET_ACTIVITY", data: {}, evt: null, nonce }));
@@ -644,8 +661,7 @@ function handleDiscordRpcMessage(message, state, socket) {
   }
 
   if (cmd === "CLEAR_ACTIVITY") {
-    state.lastRpcActivity = null;
-    state.lastRpcActivityAt = Date.now();
+    state.rpcActivities.delete(socket);
     if (socket && !socket.destroyed) {
       safeSocketWrite(socket, makeRpcFrame(1, { cmd: "CLEAR_ACTIVITY", data: {}, evt: null, nonce }));
     }
@@ -666,6 +682,7 @@ function getLinuxDiscordIpcDirs() {
   };
 
   pushDir(process.env.BF_RPC_DIR);
+  if (process.env.BF_RPC_DIR_ONLY === "1") return dirs;
   pushDir(process.env.XDG_RUNTIME_DIR);
   if (Number.isFinite(Number(process.getuid && process.getuid()))) {
     pushDir(path.join("/run/user", String(process.getuid())));
@@ -745,6 +762,9 @@ function startDiscordRpcCapture(state) {
 
     const server = net.createServer((socket) => {
       let buf = Buffer.alloc(0);
+      socket.on("close", () => {
+        state.rpcActivities.delete(socket);
+      });
       socket.on("error", (error) => {
         if (!isIgnorableSocketWriteError(error)) {
           console.warn("[BetterFluxer Bridge] RPC socket error:", String((error && error.message) || error || "unknown"));
@@ -867,15 +887,17 @@ async function queryMacMedia() {
 
 async function queryUniversalNowPlaying(state) {
   const now = Date.now();
-  let rpcFallback = null;
-  if (state && state.lastRpcActivity && now - Number(state.lastRpcActivityAt || 0) < 180000) {
-    const raw = state.lastRpcActivity.raw && typeof state.lastRpcActivity.raw === "object" ? state.lastRpcActivity.raw : {};
-    const base = state.lastRpcActivity.normalized && typeof state.lastRpcActivity.normalized === "object"
-      ? { ...state.lastRpcActivity.normalized }
+  const activeRpc = state && state.rpcActivities
+    ? Array.from(state.rpcActivities).reverse().find(([socket]) => !socket.destroyed)?.[1]
+    : null;
+  if (activeRpc) {
+    const raw = activeRpc.raw && typeof activeRpc.raw === "object" ? activeRpc.raw : {};
+    const base = activeRpc.normalized && typeof activeRpc.normalized === "object"
+      ? { ...activeRpc.normalized }
       : {};
     const ts = raw.timestamps && typeof raw.timestamps === "object" ? raw.timestamps : null;
-    const startMs = ts && Number.isFinite(Number(ts.start)) ? Number(ts.start) : null;
-    const endMs = ts && Number.isFinite(Number(ts.end)) ? Number(ts.end) : null;
+    const startMs = ts && ts.start != null && Number.isFinite(Number(ts.start)) ? Number(ts.start) : null;
+    const endMs = ts && ts.end != null && Number.isFinite(Number(ts.end)) ? Number(ts.end) : null;
     if (startMs != null) {
       base.positionMs = Math.max(0, now - startMs);
     }
@@ -885,27 +907,17 @@ async function queryUniversalNowPlaying(state) {
     if (base && base.ok && base.hasSession) {
       return base;
     }
-    rpcFallback = {
-      ok: true,
-      hasSession: false,
-      source: String(base.source || "discord-rpc-pipe"),
-      error: String(base.error || "No active RPC session")
-    };
   }
 
   let fallback = null;
   if (process.platform === "win32") {
     const tuna = await queryTunaNowPlaying(state);
     if (tuna && tuna.ok && tuna.hasSession) return tuna;
-    fallback = tuna && tuna.ok
-      ? tuna
-      : { ok: false, hasSession: false, source: "windows-now-playing", error: "No active RPC or Tuna session" };
+    fallback = tuna;
   } else if (process.platform === "linux") {
     const tuna = await queryTunaNowPlaying(state);
     if (tuna && tuna.ok && tuna.hasSession) return tuna;
-    fallback = tuna && tuna.ok
-      ? tuna
-      : { ok: false, hasSession: false, source: "linux-now-playing", error: "No active Tuna session" };
+    fallback = tuna;
   } else if (process.platform === "darwin") {
     const mac = await queryMacMedia();
     if (mac.ok && mac.hasSession) return mac;
@@ -916,15 +928,10 @@ async function queryUniversalNowPlaying(state) {
     fallback = { ok: false, error: `Unsupported platform: ${process.platform}` };
   }
 
-  const preferredFallback =
-    fallback && fallback.hasSession
-      ? fallback
-      : rpcFallback || fallback;
-
-  if (loadBridgeSettings().nerdModeEnabled && (!preferredFallback || !preferredFallback.hasSession)) {
+  if (loadBridgeSettings().nerdModeEnabled && (!fallback || !fallback.hasSession)) {
     return buildNerdModeNowPlaying();
   }
-  return preferredFallback;
+  return fallback;
 }
 
 function formatNowPlayingForLog(np) {
@@ -995,7 +1002,7 @@ function setupConsoleControls(state, options = {}) {
     } else if (cmd === "watch status") {
       console.log(`[BetterFluxer Bridge] Watch ${state.watchEnabled ? "on" : "off"}`);
     } else if (cmd === "rpc status") {
-      const recentRpc = Boolean(state.lastRpcActivity && Date.now() - Number(state.lastRpcActivityAt || 0) < 180000);
+      const recentRpc = Array.from(state.rpcActivities.keys()).some((socket) => !socket.destroyed);
       console.log(
         `[BetterFluxer Bridge] RPC pipes=${(state.rpcServers || []).length} bindErrors=${(state.rpcBindErrors || []).length} recentActivity=${recentRpc}`
       );
@@ -1041,8 +1048,7 @@ async function main() {
     watchTimer: null,
     lastNowPlaying: null,
     lastNowPlayingAt: 0,
-    lastRpcActivity: null,
-    lastRpcActivityAt: 0,
+    rpcActivities: new Map(),
     rpcServers: [],
     rpcBindErrors: [],
     lastTuna: null,

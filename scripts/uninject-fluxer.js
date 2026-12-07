@@ -6,6 +6,8 @@ const {
   parseArgs,
   getFluxerAppPath,
   resolvePaths,
+  hasPackedPreload,
+  unpatchPackedPreload,
   unpatchPreload,
   unpatchMainIpcHandlers
 } = require("./lib/fluxer-injector-utils");
@@ -21,13 +23,14 @@ function main() {
   });
 
   const paths = resolvePaths(appPath);
+  const packed = hasPackedPreload(paths) && !fs.existsSync(paths.preloadPath);
 
   // eslint-disable-next-line no-console
   console.log(`[BetterFluxer] Target app: ${appPath}`);
   // eslint-disable-next-line no-console
-  console.log(`[BetterFluxer] Preload: ${paths.preloadPath}`);
+  console.log(`[BetterFluxer] Preload: ${packed ? `${paths.asarPath}/${paths.packedPreloadEntry}` : paths.preloadPath}`);
   // eslint-disable-next-line no-console
-  console.log(`[BetterFluxer] Inject dir: ${paths.injectedRoot}`);
+  if (!packed) console.log(`[BetterFluxer] Inject dir: ${paths.injectedRoot}`);
 
   if (dryRun) {
     // eslint-disable-next-line no-console
@@ -35,9 +38,9 @@ function main() {
     return;
   }
 
-  const result = unpatchPreload(paths.preloadPath, paths.backupPreloadPath);
-  unpatchMainIpcHandlers(paths.mainIpcHandlersPath, paths.backupMainIpcHandlersPath);
-  if (fs.existsSync(paths.backupAsarPath)) {
+  const result = packed ? unpatchPackedPreload(paths) : unpatchPreload(paths.preloadPath, paths.backupPreloadPath);
+  if (!packed) unpatchMainIpcHandlers(paths.mainIpcHandlersPath, paths.backupMainIpcHandlersPath);
+  if (!packed && fs.existsSync(paths.backupAsarPath)) {
     fs.copyFileSync(paths.backupAsarPath, paths.asarPath);
   }
   const legacyInjectorPath = path.join(paths.preloadDir, "betterfluxer.injector.js");
@@ -45,7 +48,7 @@ function main() {
     fs.rmSync(legacyInjectorPath, { force: true });
   }
 
-  if (fs.existsSync(paths.injectedRoot)) {
+  if (!packed && fs.existsSync(paths.injectedRoot)) {
     fs.rmSync(paths.injectedRoot, { recursive: true, force: true });
   }
 
